@@ -176,6 +176,7 @@ input[type='search'] {
 }
 .row-between {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
@@ -185,7 +186,9 @@ input[type='search'] {
 .auth-status {
   color: #334155;
   line-height: 1.35;
-  flex: 1;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .inline-err {
   color: #991b1b;

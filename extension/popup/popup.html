@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Canary</title>
+    <title>file mail</title>
     <link rel="stylesheet" href="../canary-theme.css" />
     <link rel="stylesheet" href="popup.css" />
     <link rel="stylesheet" href="../ui.css" />
@@ -32,7 +32,6 @@
           <input type="text" id="mail-description" spellcheck="false" placeholder="Uses subject if empty" />
         </label>
 <label class="field"><span>Folder</span><select id="filing-folder"><option value="">Matter root</option></select></label><p class="muted">The email and its attachments are saved together.</p></details>
-        <button type="button" class="primary" id="btn-file" disabled>File email</button>
         <p class="filing-foot">
           <button type="button" class="link" id="btn-open-setup">Connection settings</button>
         </p>
@@ -81,7 +80,10 @@
       </p>
 
 <footer class="app-footer"><span id="account-summary">Canary mail</span><button type="button" class="link" data-activity>Recent activity</button></footer>
-      <div class="status" id="out" role="status" aria-live="polite"></div>
+      <div class="action-dock" id="action-dock">
+        <button type="button" class="primary" id="btn-file" disabled>File email</button>
+        <div class="status" id="out" role="status" aria-live="polite"></div>
+      </div>
     </div>
     <script src="../canary-shared.js"></script>
     <script src="../ui.js"></script>

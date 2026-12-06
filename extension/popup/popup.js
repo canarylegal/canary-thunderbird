@@ -47,6 +47,9 @@
   const isSetupTab = new URLSearchParams(search).get('setup') === '1'
 
   if (isSetupTab) document.documentElement.classList.add('canary-setup-tab')
+  else if (!isCompanion && globalThis.document && globalThis.document.documentElement) {
+    globalThis.document.documentElement.classList.add('canary-popup')
+  }
 
   const ORIGIN_KEY = 'canaryApiOrigin'
   const JWT_KEY = 'canary_jwt'
@@ -55,6 +58,9 @@
   let selectedCaseId = ''
   let filingMessageId = null
   let possibleCopies = []
+  /** Same message and matter stay locked after a successful file until one of them changes. */
+  let filedLock = null
+  let expandCopiesForCase = ''
   let recentCaseIds = []
   let linkedCaseId = ''
   let filingLookupGeneration = 0
@@ -80,6 +86,9 @@
       el.classList.add(asError ? 'err' : 'ok')
     }
     el.textContent = text || ''
+    if (text && typeof el.scrollIntoView === 'function') {
+      try { el.scrollIntoView({ block: 'nearest' }) } catch (_) { /* already in view */ }
+    }
   }
 
   function setLinkedCaseLineEl(el, { text, state }) {
@@ -154,6 +163,82 @@
     return allCases.filter((c) => matterSearchText(c).includes(q))
   }
 
+  function filingLocked() {
+    return !!(filedLock
+      && String(filedLock.messageId) === String(filingMessageId)
+      && String(filedLock.caseId) === String(selectedCaseId))
+  }
+
+  function syncFileButton() {
+    const fileBtn = $('btn-file')
+    if (!fileBtn) return
+    const locked = filingLocked()
+    fileBtn.disabled = !selectedCaseId || locked
+    if (!selectedCaseId) fileBtn.textContent = 'File email'
+    else if (locked) fileBtn.textContent = 'Filed'
+    else fileBtn.textContent = 'File to ' + ((allCases.find(c => String(c.id) === selectedCaseId) || {}).case_number || 'selected matter')
+  }
+
+  function copyFiledAt(match) {
+    const raw = match && (match.filed_at || match.created_at)
+    if (!raw) return ''
+    const when = new Date(raw)
+    return Number.isNaN(when.getTime()) ? '' : when.toLocaleString()
+  }
+
+  function renderPossibleCopies(el) {
+    if (!el) return
+    el.querySelectorAll('.match-card').forEach(n => n.remove())
+    const groups = new Map()
+    for (const match of possibleCopies) {
+      const key = String(match.id)
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key).push(match)
+    }
+    for (const [id, copies] of groups) {
+      const ui = globalThis.canaryUi
+      const card = ui.node('section', null, 'match-card')
+      const title = ui.node('div')
+      ui.matter(title, copies[0])
+      card.append(title)
+      const details = ui.node('details')
+      const summary = ui.node('summary', 'Review ' + copies.length + ' possible ' + (copies.length === 1 ? 'copy' : 'copies'))
+      details.append(summary)
+      if (expandCopiesForCase && String(id) === String(expandCopiesForCase)) details.open = true
+      for (const match of copies) {
+        const row = ui.node('div', null, 'copy-row')
+        const meta = [match.folder_path || 'Matter root', copyFiledAt(match)].filter(Boolean).join(' · ')
+        row.append(ui.node('span', match.file_name), ui.node('small', meta, 'file-meta'))
+        const view = ui.node('button', 'View copy', 'link')
+        view.type = 'button'
+        view.onclick = () => { void ui.preview(id, match.file_id).catch(e => out($('out'), e.message, true)) }
+        row.append(view)
+        details.append(row)
+      }
+      const choose = ui.node('button', 'Use this matter', 'ghost')
+      choose.type = 'button'
+      choose.onclick = () => { setCaseSelection(id, matterLabel(copies[0])); renderCaseResults() }
+      card.append(details, choose)
+      el.append(card)
+    }
+  }
+
+  function rememberFiledCopy(caseId, filed) {
+    const row = allCases.find(c => String(c.id) === String(caseId)) || possibleCopies.find(c => String(c.id) === String(caseId)) || { id: caseId }
+    const fileId = String((filed && filed.fileId) || ('filed-' + Date.now()))
+    if (possibleCopies.some(c => String(c.file_id) === fileId)) return
+    possibleCopies.push({
+      id: row.id || caseId,
+      case_number: row.case_number,
+      client_name: row.client_name,
+      matter_description: row.matter_description,
+      file_id: fileId,
+      file_name: (filed && filed.filename) || 'Email',
+      folder_path: ($('filing-folder') && $('filing-folder').value) || '',
+      filed_at: new Date().toISOString(),
+    })
+  }
+
   function setCaseSelection(caseId, labelText) {
     selectedCaseId = caseId ? String(caseId) : ''
     const selEl = $('case-selected')
@@ -167,8 +252,7 @@
         selEl.textContent = ''
       }
     }
-    const fileBtn = $('btn-file')
-    if (fileBtn) { fileBtn.disabled = !selectedCaseId; fileBtn.textContent = selectedCaseId ? 'File to ' + ((allCases.find(c => String(c.id) === selectedCaseId) || {}).case_number || 'selected matter') : 'File email' }
+    syncFileButton()
     if ($('change-matter')) $('change-matter').hidden = !selectedCaseId
     if ($('case-search')) $('case-search').closest('label').hidden = !!selectedCaseId
     if ($('case-results')) $('case-results').hidden = !!selectedCaseId
@@ -692,7 +776,13 @@
       return
     }
     let h = got.header
-    if (filingMessageId !== h.id) { filingMessageId = h.id; possibleCopies = []; setCaseSelection('', '') }
+    if (filingMessageId !== h.id) {
+      filingMessageId = h.id
+      possibleCopies = []
+      if (!filedLock || String(filedLock.messageId) !== String(h.id)) filedLock = null
+      expandCopiesForCase = ''
+      setCaseSelection('', '')
+    }
     const summary = $('message-summary')
     if (summary) summary.replaceChildren(globalThis.canaryUi.node('strong', h.subject || 'Email'), globalThis.canaryUi.node('small', h.author || ''), globalThis.canaryUi.node('small', h.date ? new Date(h.date).toLocaleString() : ''))
     if (h && h.id != null && ext.messages) {
@@ -746,20 +836,7 @@
       for (const old of el.querySelectorAll('.filing-more')) old.remove()
       if (!offset) possibleCopies = []
       for (const match of matches) if (!possibleCopies.some(old => old.file_id === match.file_id && old.id === match.id)) possibleCopies.push(match)
-      el.querySelectorAll('.match-card').forEach(n => n.remove())
-      const groups = new Map()
-      for (const match of possibleCopies) { const key = String(match.id); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(match) }
-      for (const [id, copies] of groups) {
-        const ui = globalThis.canaryUi, card = ui.node('section', null, 'match-card'), title = ui.node('div')
-        ui.matter(title, copies[0]); card.append(title)
-        const details = ui.node('details'), summary = ui.node('summary', 'Review ' + copies.length + ' possible ' + (copies.length === 1 ? 'copy' : 'copies')); details.append(summary)
-        for (const match of copies) {
-          const row = ui.node('div', null, 'copy-row'); row.append(ui.node('span', match.file_name), ui.node('small', match.folder_path || 'Matter root', 'file-meta'))
-          const view = ui.node('button', 'View copy', 'link'); view.type = 'button'; view.onclick = () => { void ui.preview(id, match.file_id).catch(e => out($('out'), e.message, true)) }; row.append(view); details.append(row)
-        }
-        const choose = ui.node('button', 'Use this matter', 'ghost'); choose.type = 'button'; choose.onclick = () => { setCaseSelection(id, matterLabel(copies[0])); renderCaseResults() }
-        card.append(details, choose); el.append(card)
-      }
+      renderPossibleCopies(el)
       if (body && body.next_offset != null) {
         const more = document.createElement('button')
         more.type = 'button'; more.className = 'filing-more'; more.textContent = 'Show more possible copies'
@@ -912,34 +989,18 @@
     const backFilingWrap = $('setup-filing-back-wrap')
     const mailDesc = $('mail-description')
 
-    let openingSetup = false
-    async function openSetupTab() {
-      if (openingSetup) return
-      openingSetup = true
-      try {
-        const params = new URLSearchParams(search)
-        const selected = await getSingleMessageHeaderOrError(ext).catch(() => null)
-        if (selected && selected.header) {
-          params.set('contextFiling', '1')
-          params.set('messageId', String(selected.header.id))
-        }
-        if (originInput && originInput.value) params.set('site', originInput.value)
-        const result = await ext.runtime.sendMessage({ type: 'canary-open-connection-settings', query: params.toString() })
-        if (!result || !result.ok) throw new Error(result && result.detail || 'Could not open connection settings.')
-        globalThis.close()
-      } catch (e) {
-        openingSetup = false
-        out(outEl, e.message, true)
-      }
-    }
-
     async function syncBlockVisibility() {
       const ready = await isSessionReady(ext)
       const showServer = !ready || settingsOpen
-      if (showServer && !isSetupTab) { void openSetupTab(); return }
       if (blockSetup) blockSetup.hidden = !showServer
       if (blockFiling) blockFiling.hidden = showServer
       if (backFilingWrap) backFilingWrap.hidden = !(ready && settingsOpen)
+      const fileBtn = $('btn-file')
+      if (fileBtn) fileBtn.hidden = !!showServer
+      const expand = $('companion-launch-wrap')
+      if (expand && !isCompanion && !contextFilingMessageId && !isSetupTab) expand.hidden = !!settingsOpen
+      const account = $('account-summary')
+      if (account) account.hidden = !!(ready && settingsOpen)
       setSubhead(showServer ? 'server' : 'filing')
       if (!showServer) {
         const t = await getJwt(ext)
@@ -1022,7 +1083,6 @@
     })
 
     async function testConnection() {
-      if (!isSetupTab) return openSetupTab()
       if (!originInput) return
       if (siteSetupController) siteSetupController.abort()
       const controller = new AbortController()
@@ -1170,7 +1230,6 @@
     }
 
     async function connectToCanary() {
-      if (!isSetupTab) return openSetupTab()
       loginShowErr('')
       out($('out'), '', false)
       const origin = readOriginFromInput()
@@ -1241,7 +1300,8 @@
         type: 'canary-file-message-background', origin, caseId,
         messageId: normalizeMessageId(header.id),
         filename: sanitizeFilename(desc || mailItemSubjectFromHeader(header)) + '.eml',
-        folder: $('filing-folder').value, matterLabel: ($('case-selected') && $('case-selected').textContent) || '',
+        folder: $('filing-folder').value,
+        matterLabel: matterLabel(allCases.find(c => String(c.id) === String(caseId)) || possibleCopies.find(c => String(c.id) === String(caseId)) || { id: caseId }),
       })
       if (!response || !response.ok) throw new Error(response && response.detail || 'Could not file email.')
       return response.filed
@@ -1300,7 +1360,6 @@
     const btnOpenSetup = $('btn-open-setup')
     if (btnOpenSetup) {
       btnOpenSetup.onclick = () => {
-        if (!isSetupTab) { void openSetupTab(); return }
         settingsOpen = true
         void syncBlockVisibility()
       }
@@ -1372,13 +1431,23 @@
           try {
             const filed = await fileMessageToCaseInternal(ext, token, origin, caseId, messageId)
             if (mailDesc) { mailDesc.value = ''; delete mailDesc.dataset.userEdited }
-            out($('out'), filed.scanState === 'blocked'
-              ? 'Upload blocked by the security scan. The Canary tag was not applied.'
-              : 'Uploaded to Canary. The Canary tag will be added after the security check succeeds. You can close this popup.', false)
+            if (filed.scanState === 'blocked') {
+              out($('out'), 'Upload blocked by the security scan. The Canary tag was not applied.', false)
+            } else {
+              filedLock = { messageId, caseId }
+              expandCopiesForCase = caseId
+              await refreshLinkedCaseBanner(ext, token, origin)
+              if (filed.fileId && !possibleCopies.some(c => String(c.file_id) === String(filed.fileId))) rememberFiledCopy(caseId, filed)
+              const line = $('linked-case-line')
+              setLinkedCaseLineEl(line, { text: 'Filed. Review the copies before filing another.', state: 'ok' })
+              renderPossibleCopies(line)
+              expandCopiesForCase = ''
+              out($('out'), 'Uploaded to Canary. The Canary tag will be added after the security check succeeds.', false)
+            }
           } catch (e) {
             out($('out'), e && e.message ? String(e.message) : 'Failed.', true)
           } finally {
-            fileBtn.disabled = !selectedCaseId
+            syncFileButton()
           }
         })()
       }

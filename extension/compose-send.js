@@ -41,7 +41,9 @@
     }
 
     const pending = await sh.fetchPendingSend(jwt, origin)
-    if (pending && pending.active && pending.case_id) {
+    const classify = globalThis.canaryPendingSend && globalThis.canaryPendingSend.classifyPendingSend
+    const pendingKind = classify ? classify(pending, Date.now()) : 'ignore'
+    if (pendingKind === 'fresh' && pending && pending.case_id) {
       if (!caseId) caseId = String(pending.case_id)
     }
 

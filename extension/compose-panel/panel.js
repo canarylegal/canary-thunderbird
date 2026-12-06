@@ -22,6 +22,33 @@
   /** Reply/forward — do not change To or enable recipient picker. */
   let isReplyCompose = false
 
+  function fileKind(file) {
+    const mime = String((file && file.mime_type) || '').split(';')[0].trim().toLowerCase()
+    const known = {
+      'application/pdf': 'PDF',
+      'application/msword': 'Word document',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word document',
+      'application/vnd.ms-excel': 'Excel spreadsheet',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel spreadsheet',
+      'application/vnd.ms-powerpoint': 'PowerPoint',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PowerPoint',
+      'message/rfc822': 'Email',
+      'text/plain': 'Text',
+      'text/html': 'HTML',
+      'image/jpeg': 'JPEG image',
+      'image/png': 'PNG image',
+      'image/gif': 'GIF image',
+      'image/webp': 'WebP image',
+    }
+    if (known[mime]) return known[mime]
+    if (mime.indexOf('image/') === 0) return 'Image'
+    const ext = String((file && file.original_filename) || '').split('.').pop().toLowerCase()
+    if (ext === 'doc' || ext === 'docx') return 'Word document'
+    if (ext === 'pdf') return 'PDF'
+    if (ext === 'eml') return 'Email'
+    return 'Document'
+  }
+
   function sendRuntimeMessage(ext, payload) {
     return new Promise(function (resolve) {
       if (!ext.runtime || !ext.runtime.sendMessage) {
@@ -93,7 +120,18 @@
       }
     }
     let id = await cs().getActiveComposeTab(ext)
-    if (id != null) return id
+    if (id != null) {
+      if (ext.compose && typeof ext.compose.getComposeDetails === 'function') {
+        try {
+          await ext.compose.getComposeDetails(id)
+          return id
+        } catch (_) {
+          /* closed compose — do not reuse its matter */
+        }
+      } else {
+        return id
+      }
+    }
     if (ext.tabs && ext.tabs.query) {
       try {
         const composeTabs = await ext.tabs.query({ type: 'messageCompose' })
@@ -184,7 +222,7 @@
       btn.className = 'case-result-row' + (selectedCase && String(selectedCase.id) === id ? ' is-selected' : '')
       globalThis.canaryUi.matter(btn, c)
       btn.onclick = () => {
-        void selectCase(c).catch(e => out(authErrorHint(e), true))
+        void selectCase(c, { userPick: true }).catch(e => out(authErrorHint(e), true))
       }
       box.appendChild(btn)
     }
@@ -445,9 +483,14 @@
       const available = !f.scan_state || ['clean','unscanned'].includes(f.scan_state)
       const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = selectedAttachIds.includes(id); cb.disabled = !available; cb.setAttribute('aria-label', f.original_filename || id)
       cb.onchange = () => toggleAttachFile(id)
+      const icon = document.createElement('img')
+      icon.className = 'tb-file-icon'
+      icon.alt = ''
+      icon.setAttribute('aria-hidden', 'true')
+      icon.src = 'icons/' + ((attachUi() && attachUi().fileIconName && attachUi().fileIconName(f)) || 'file-generic.svg')
       const text = globalThis.canaryUi.node('span', f.original_filename || id)
-      text.append(globalThis.canaryUi.node('small', available ? ((f.mime_type || 'Document') + (f.size_bytes ? ' · ' + (f.size_bytes / 1024).toFixed(0) + ' KB' : '')) : f.scan_state === 'blocked' ? 'Blocked by security scan' : 'Security check pending — cannot attach yet', 'file-meta'))
-      row.append(cb, text)
+      text.append(globalThis.canaryUi.node('small', available ? (fileKind(f) + (f.size_bytes ? ' · ' + (f.size_bytes / 1024).toFixed(0) + ' KB' : '')) : f.scan_state === 'blocked' ? 'Blocked by security scan' : 'Security check pending — cannot attach yet', 'file-meta'))
+      row.append(cb, icon, text)
       if (available) { const preview = globalThis.canaryUi.node('button', 'Preview', 'link'); preview.onclick = () => { void globalThis.canaryUi.preview(String(selectedCase.id), id).catch(e => { $('attach-status').textContent = e.message }) }; row.append(preview) }
       root.appendChild(row)
     }
@@ -518,7 +561,7 @@
     selectedAttachIds = (st && st.attachmentFileIds) || []
   }
 
-  async function selectCase(c) {
+  async function selectCase(c, options) {
     const generation = ++caseLoadGeneration
     caseLoading = true
     $('btn-apply').disabled = true
@@ -560,6 +603,16 @@
     updateMatterPickVisibility()
     updateAttachSummary()
     await persistState(ext)
+    if (options && options.userPick) {
+      await cs().setTabState(ext, composeTabId, {
+        prefillStatus: '',
+        prefilledCaseNumber: '',
+        prefilledClientName: '',
+        prefilledMatterTitle: '',
+        prefilledFromPending: false,
+      })
+      updatePrefillHint(null)
+    }
   }
 
   function fillMatterFields() {
@@ -668,7 +721,7 @@
       statusEl.hidden = false
       statusEl.textContent =
         'Sign in via Canary toolbar (Server & sign-in) to file this message to a matter.'
-    } else if (s === 'pending-send' && st && st.caseId) {
+    } else if (s === 'pending-send' && st && st.caseId && !(selectedCase && String(selectedCase.id) !== String(st.caseId))) {
       statusEl.hidden = false
       const label = sh().matterLabel({
         case_number: st.prefilledCaseNumber,
@@ -1013,7 +1066,7 @@
     })
 
     $('btn-setup').addEventListener('click', () => {
-      void ext.runtime.sendMessage({ type: 'canary-open-connection-settings' }).then(r => { if (r && r.ok) globalThis.close() })
+      void ext.runtime.sendMessage({ type: 'canary-open-companion' })
     })
 
     const btnAttach = $('btn-attach-from-file')
@@ -1108,7 +1161,7 @@
             attachmentFileIds: form.attachmentFileIds,
             composeAutoApplied: true, fileOnSend: form.fileOnSend,
           })
-          await sh().syncPendingSend(jwt, origin, form.fileOnSend ? form.caseId : null, null)
+          if (!form.fileOnSend) await sh().syncPendingSend(jwt, origin, null, null)
           out(form.fileOnSend ? 'Draft updated. Your sent email will file to the selected matter.' : 'Draft updated. This email will not be filed on send.', false)
         } catch (e) {
           out(authErrorHint(e), true)

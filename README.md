@@ -1,6 +1,6 @@
 # Canary — file to matter
 
-Development candidate 1.5.45 implements the reviewed mail interface across filing, activity, connection settings, compose and attachments. Version 1.5.44 is published on the GitHub release channel. Source and distribution repository: `canarylegal/canary-thunderbird`. Actions remain disabled. Build this candidate with `npm run build`; building does not publish it. Extension source and tests live under `extension/`; server integration APIs remain in canarycms.
+Development candidate 1.5.46 keeps connection settings in the toolbar popup, shows a file icon on each compose attachment, and binds a matter only from a fresh Canary handoff. Version 1.5.44 is published on the GitHub release channel. Source and distribution repository: `canarylegal/canary-thunderbird`. Actions remain disabled. Build this candidate with `npm run build`; building does not publish it. Extension source and tests live under `extension/`; server integration APIs remain in canarycms.
 
 ## Install and connect
 

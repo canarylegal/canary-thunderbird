@@ -5,6 +5,10 @@
 ;(function () {
   'use strict'
 
+  // Marks this page so canary-shared performs network calls here. Content tabs
+  // must not: their permission lookup stays false after the site is allowed.
+  globalThis.__canaryBackground = true
+
   var ext = typeof messenger !== 'undefined' ? messenger : typeof browser !== 'undefined' ? browser : null
   if (!ext || !ext.runtime || !ext.runtime.onMessage) {
     return
@@ -29,7 +33,35 @@
     })()
   }
 
-  ext.runtime.onMessage.addListener(function (message, _sender, sendResponse) {
+  ext.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (message && message.type === 'canary-secure-fetch') {
+      void (async function () {
+        try {
+          const own = ext.runtime.getURL('')
+          if (!sender || !sender.url || sender.url.indexOf(own) !== 0) {
+            sendResponse({ ok: false, error: 'Canary requests must come from the add-on.' })
+            return
+          }
+          const res = await globalThis.canaryShared.secureFetch(message.url, {
+            method: message.method || 'GET',
+            headers: message.headers || {},
+            body: typeof message.body === 'string' ? message.body : undefined,
+          })
+          const bytes = new Uint8Array(await res.arrayBuffer())
+          sendResponse({
+            ok: true,
+            status: res.status,
+            statusText: res.statusText || '',
+            contentType: res.headers.get('content-type') || '',
+            encoding: 'base64',
+            body: globalThis.canaryShared.bytesToBase64(bytes),
+          })
+        } catch (e) {
+          sendResponse({ ok: false, error: (e && e.message) || String(e) })
+        }
+      })()
+      return true
+    }
     if (message && message.type === 'canary-handoff-auth-status') {
       void (async function () {
         try {
@@ -50,9 +82,9 @@
       return true
     }
     if (message && message.type === 'canary-open-connection-settings') {
-      globalThis.canaryOpenConnectionTab(message.query).then(sendResponse,
-        e => sendResponse({ ok: false, detail: e.message }))
-      return true
+      // Connection settings expand inside the Canary popup. Do not open a mail tab.
+      sendResponse({ ok: true })
+      return false
     }
     if (message && message.type === 'canary-open-companion') {
       void (async function () {
@@ -81,13 +113,6 @@
             message.fileId,
             message.internetMessageId,
           )
-          const sync = globalThis.canaryShared.syncPendingSend
-          if (sync && message.caseId) {
-            const auth = await globalThis.canaryShared.getStoredAuth(ext)
-            if (auth.jwt && auth.origin) {
-              await sync(auth.jwt, auth.origin, String(message.caseId), message.fileId || null)
-            }
-          }
           sendResponse({ ok: true })
         } catch (e) {
           sendResponse({ ok: false, detail: (e && e.message) || String(e) })
@@ -375,6 +400,19 @@
     }
     return false
   })
+
+  // Older builds opened connection settings as a mail tab. Close any that are still open.
+  if (ext.tabs && typeof ext.tabs.query === 'function') {
+    const setupPrefix = ext.runtime.getURL('popup/popup.html?')
+    void ext.tabs.query({}).then(function (tabs) {
+      (tabs || []).forEach(function (tab) {
+        if (!tab || tab.id == null || !tab.url) return
+        if (tab.url.indexOf(setupPrefix) === 0 && tab.url.indexOf('setup=1') !== -1) {
+          try { void ext.tabs.remove(tab.id) } catch (_) { /* already closed */ }
+        }
+      })
+    }).catch(function () {})
+  }
 
   // Protocol handler opens open-handoff.html — poll then close that tab so it doesn't linger.
   if (ext.tabs && typeof ext.tabs.onUpdated === 'object' && ext.tabs.onUpdated.addListener) {

@@ -122,7 +122,7 @@
         })
         void tick().catch(() => {})
       }
-      return { ok: true, filed: { fileId: filed.fileId, scanState: filed.scanState === 'blocked' ? 'blocked' : 'pending' } }
+      return { ok: true, filed: { fileId: filed.fileId, scanState: filed.scanState === 'blocked' ? 'blocked' : 'pending', filename: message.filename || '' } }
     })().catch(async e => { await history(activity, 'failed'); throw e }).finally(() => uploads.delete(key))
     uploads.set(key, task)
     return task

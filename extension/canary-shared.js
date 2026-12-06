@@ -82,11 +82,69 @@
     }
   }
 
-  async function secureFetch(url, options) {
-    const target = new URL(url)
-    if (target.protocol !== 'https:' || target.username || target.password) {
-      throw new Error('Canary connections require HTTPS without URL credentials.')
+  function headersToObject(headers) {
+    const out = {}
+    if (!headers) return out
+    if (typeof headers.forEach === 'function') {
+      headers.forEach(function (value, key) { out[key] = value })
+      return out
     }
+    if (Array.isArray(headers)) {
+      for (let i = 0; i < headers.length; i++) out[headers[i][0]] = headers[i][1]
+      return out
+    }
+    const keys = Object.keys(headers)
+    for (let i = 0; i < keys.length; i++) out[keys[i]] = headers[keys[i]]
+    return out
+  }
+
+  function bytesToBase64(bytes) {
+    let binary = ''
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+    return btoa(binary)
+  }
+
+  function base64ToBytes(value) {
+    const bin = atob(value || '')
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return bytes
+  }
+
+  // Thunderbird content tabs (the connection panel) report the granted site
+  // permission as missing, so their fetch never starts. The background page
+  // sees the grant and already reaches Canary. Pages hand the request over.
+  function proxySecureFetch(url, options) {
+    const ext = getGecko()
+    const opts = options || {}
+    return ext.runtime.sendMessage({
+      type: 'canary-secure-fetch',
+      url: url,
+      method: opts.method || 'GET',
+      headers: headersToObject(opts.headers),
+      body: typeof opts.body === 'string' ? opts.body : null,
+    }).then(function (response) {
+      if (!response || response.ok === false && response.error) {
+        throw new Error((response && response.error) || 'No response from Canary.')
+      }
+      const body = response.encoding === 'base64' ? base64ToBytes(response.body) : (response.body || '')
+      const headers = new Headers()
+      if (response.contentType) headers.set('content-type', response.contentType)
+      return new Response(body, {
+        status: response.status,
+        statusText: response.statusText || '',
+        headers: headers,
+      })
+    })
+  }
+
+  function canProxySecureFetch() {
+    if (globalThis.__canaryBackground) return false
+    const ext = getGecko()
+    return !!(ext && ext.runtime && typeof ext.runtime.sendMessage === 'function')
+  }
+
+  async function directSecureFetch(target, options) {
     const ext = getGecko()
     const saved = await ext.storage.local.get(ORIGIN_KEY)
     if (normalizeOrigin(saved && saved[ORIGIN_KEY]) !== target.origin) {
@@ -97,6 +155,27 @@
     }
     // Never follow a redirect carrying tokens, documents or request bodies.
     return fetch(target.href, Object.assign({}, options, { redirect: 'error', credentials: 'omit' }))
+  }
+
+  async function secureFetch(url, options) {
+    const target = new URL(url)
+    if (target.protocol !== 'https:' || target.username || target.password) {
+      throw new Error('Canary connections require HTTPS without URL credentials.')
+    }
+    // The background page, and any page that can see the granted host, fetch
+    // directly so cancellation and file uploads keep their body and abort
+    // signal. Content tabs report that grant as missing, so those hand the
+    // request to the background, which can see it.
+    if (!canProxySecureFetch()) return directSecureFetch(target, options)
+    const ext = getGecko()
+    try {
+      const saved = await ext.storage.local.get(ORIGIN_KEY)
+      const sameSite = normalizeOrigin(saved && saved[ORIGIN_KEY]) === target.origin
+      if (sameSite && await ext.permissions.contains({ origins: [sitePermission(target.origin)] })) {
+        return directSecureFetch(target, options)
+      }
+    } catch (_) { /* a content tab can fail this lookup; the background rechecks */ }
+    return proxySecureFetch(target.href, options)
   }
 
   function apiRoot(origin) {
@@ -352,6 +431,60 @@
     throw new Error('Authorization timed out. Finish sign-in in your browser, then try Connect to Canary again.')
   }
 
+  async function pluginErrorDetail(res) {
+    const body = await res.json().catch(function () { return null })
+    const detail = body && typeof body === 'object' ? body.detail : ''
+    return typeof detail === 'string' ? detail : ''
+  }
+
+  async function registerPluginHandoff(origin, client, state, pollSecret, signal) {
+    const res = await secureFetch(apiRoot(origin) + '/auth/plugin/handoff', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ client: client, state: state, poll_secret: pollSecret }),
+      signal: signal,
+    })
+    if (!res.ok) throw new Error((await pluginErrorDetail(res)) || 'Could not start add-in authorization.')
+  }
+
+  async function claimPluginHandoff(origin, client, state, pollSecret, signal) {
+    const res = await secureFetch(apiRoot(origin) + '/auth/plugin/handoff/claim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ client: client, state: state, poll_secret: pollSecret }),
+      signal: signal,
+    })
+    const body = await res.json().catch(function () { return null })
+    const detail = body && typeof body === 'object' && typeof body.detail === 'string' ? body.detail : ''
+    if (res.status === 401 || res.status === 400) {
+      throw new Error(detail || 'Could not complete add-in authorization.')
+    }
+    if (!res.ok) throw new Error(detail || 'Could not complete add-in authorization.')
+    return body && body.access_token ? String(body.access_token) : ''
+  }
+
+  async function assertPluginHandoffStillCurrent(ext, origin, state) {
+    const saved = await ext.storage.local.get([PLUGIN_AUTH_STATE_KEY, ORIGIN_KEY])
+    const savedOrigin = saved && saved[ORIGIN_KEY]
+    if (!saved || saved[PLUGIN_AUTH_STATE_KEY] !== state || normalizeOrigin(savedOrigin) !== origin) {
+      throw new Error('The authorization changed. Connect again.')
+    }
+  }
+
+  async function waitForPluginHandoff(ext, origin, client, state, pollSecret, timeoutMs, signal) {
+    const deadline = Date.now() + (timeoutMs || 300000)
+    while (Date.now() < deadline) {
+      checkConnectCancelled(signal)
+      await assertPluginHandoffStillCurrent(ext, origin, state)
+      const token = await claimPluginHandoff(origin, client, state, pollSecret, signal)
+      checkConnectCancelled(signal)
+      await assertPluginHandoffStillCurrent(ext, origin, state)
+      if (token) return token
+      await sleep(400)
+    }
+    throw new Error('Authorization timed out. Finish sign-in in your browser, then try Connect to Canary again.')
+  }
+
   async function runPluginConnect(ext, origin, client, signal) {
     checkConnectCancelled(signal)
     const originNorm = normalizeOrigin(origin)
@@ -363,6 +496,7 @@
     }
     checkConnectCancelled(signal)
     const state = randomPluginState()
+    const pollSecret = randomPluginState() + randomPluginState()
     const redirectUri = getPluginAuthCallbackUrl(originNorm)
     await ext.storage.local.set({ [PLUGIN_AUTH_STATE_KEY]: state })
     await ext.storage.local.remove(PLUGIN_AUTH_PENDING_KEY)
@@ -372,10 +506,10 @@
         throw new Error('Cannot open your default browser from this mail client.')
       }
       checkConnectCancelled(signal)
+      await registerPluginHandoff(originNorm, client, state, pollSecret, signal)
+      checkConnectCancelled(signal)
       await ext.windows.openDefaultBrowser(connectUrl)
-      const pending = await waitForPluginAuthPending(ext, state, 300000, signal)
-      if (pending.origin !== originNorm) throw new Error('Authorization came from a different Canary site.')
-      const token = await exchangePluginToken(originNorm, client, state, pending.code, signal)
+      const token = await waitForPluginHandoff(ext, originNorm, client, state, pollSecret, 300000, signal)
       const current = await ext.storage.local.get([ORIGIN_KEY, PLUGIN_AUTH_STATE_KEY])
       if (normalizeOrigin(current[ORIGIN_KEY]) !== originNorm || current[PLUGIN_AUTH_STATE_KEY] !== state ||
           !await ext.permissions.contains({ origins: [sitePermission(originNorm)] })) {
@@ -855,6 +989,7 @@
     connectionStep,
     checkSiteHealth,
     secureFetch,
+    bytesToBase64,
     authHeaders,
     jsonAuthHeaders,
     sanitizeFilename,

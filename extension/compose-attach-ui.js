@@ -3,6 +3,23 @@
 ;(function () {
   const MAX_ATTACH = 25
 
+  function fileIconName(file) {
+    const mime = String((file && file.mime_type) || '').split(';')[0].trim().toLowerCase()
+    const ext = String((file && file.original_filename) || '').split('.').pop().toLowerCase()
+    const excel = { xls: 1, xlsx: 1, xlsm: 1, xlsb: 1 }
+    const word = { doc: 1, docx: 1, dot: 1, dotx: 1, odt: 1, rtf: 1 }
+    if (mime.indexOf('pdf') >= 0 || ext === 'pdf') return 'file-pdf.svg'
+    if (mime.indexOf('image/') === 0) return 'file-image.svg'
+    if (excel[ext] || mime.indexOf('spreadsheet') >= 0 || mime === 'application/vnd.ms-excel') return 'file-office-green.svg'
+    if (ext === 'xml' || (mime.indexOf('xml') >= 0 && mime.indexOf('wordprocessing') < 0)) return 'file-office-green.svg'
+    if (mime.indexOf('text/') === 0) return 'file-text.svg'
+    if (word[ext] || mime.indexOf('wordprocessing') >= 0 || mime.indexOf('msword') >= 0) return 'file-office.svg'
+    if (mime.indexOf('ms-powerpoint') >= 0 || mime.indexOf('presentation') >= 0) return 'file-office.svg'
+    if (mime.indexOf('zip') >= 0 || mime.indexOf('archive') >= 0 || ext === 'zip') return 'file-archive.svg'
+    if (mime === 'message/rfc822' || ext === 'eml' || ext === 'msg') return 'file-mail.svg'
+    return 'file-generic.svg'
+  }
+
   function decodeFolderSegment(seg) {
     try {
       return decodeURIComponent(String(seg || ''))
@@ -189,6 +206,12 @@
         if (opts.onStatus) opts.onStatus(next.length + ' selected.', false)
       }
       row.appendChild(cb)
+      const icon = document.createElement('img')
+      icon.className = 'tb-file-icon'
+      icon.alt = ''
+      icon.setAttribute('aria-hidden', 'true')
+      icon.src = 'icons/' + fileIconName(f)
+      row.appendChild(icon)
       const span = document.createElement('span')
       span.textContent = f.original_filename || id
       row.appendChild(span)
@@ -206,5 +229,6 @@
     matterFilesNonSystem,
     renderAttachPicker,
     decodeFolderSegment,
+    fileIconName,
   }
 })()

@@ -12,6 +12,21 @@
   const lastRelatedByTab = new Map()
   /** Allow pending-send claim retries for a few seconds after compose opens (mailto race). */
   const pendingRetryDeadlineByTab = new Map()
+  /** Canary mailto handoff. Longer rows are Outlook or a previous Apply, and must not bind a new message. */
+  const MAILTO_PENDING_TTL_MS = 900 * 1000
+  /** Covers the browser's Open Thunderbird prompt. Older mailto rows are leftovers. */
+  const MAILTO_PENDING_FRESH_MS = 3 * 60 * 1000
+
+  function classifyPendingSend(pending, now) {
+    if (!pending || pending.active !== true || pending.case_id == null || pending.case_id === '') return 'absent'
+    const exp = Date.parse(pending.expires_at || '')
+    if (!Number.isFinite(exp)) return 'unknown'
+    const age = (now == null ? Date.now() : now) - (exp - MAILTO_PENDING_TTL_MS)
+    if (age < -60000) return 'long-lived'
+    if (age <= MAILTO_PENDING_FRESH_MS) return 'fresh'
+    if (age < MAILTO_PENDING_TTL_MS + 15000) return 'stale'
+    return 'long-lived'
+  }
 
   function isReplyOrForward(details) {
     if (!details || !details.type) return false
@@ -55,9 +70,35 @@
    * Bind that matter to this compose tab and claim (clear) the pending row so a later blank
    * Write is not incorrectly linked.
    */
-  async function tryBindPendingSend(ext, tabId, jwt, origin) {
+  async function clearStalePendingIfUnchanged(jwt, origin, pending) {
+    const again = await sh().fetchPendingSend(jwt, origin)
+    if (classifyPendingSend(again, Date.now()) !== 'stale') return
+    if (String(again.case_id) !== String(pending.case_id)) return
+    if (String(again.expires_at || '') !== String(pending.expires_at || '')) return
+    await clearPendingSend(jwt, origin)
+  }
+
+  /**
+   * Bind only a mailto handoff issued in the last few minutes.
+   * A fresh handoff replaces an inherited pending matter. A stale mailto row is cleared.
+   * A long-lived row is left for its owner and does not bind this message.
+   * Returns 'bound', 'clear', or 'ignore'.
+   */
+  async function tryBindPendingSend(ext, tabId, jwt, origin, st) {
     const pending = await sh().fetchPendingSend(jwt, origin)
-    if (!pending || !pending.active || !pending.case_id) return false
+    const kind = classifyPendingSend(pending, Date.now())
+    if (kind === 'stale') {
+      await clearStalePendingIfUnchanged(jwt, origin, pending)
+      return 'clear'
+    }
+    if (kind !== 'fresh') return 'ignore'
+    if (st && st.userOverridden) return 'ignore'
+    if (st && st.caseId && !st.prefilledFromPending && !st.prefilledFromReply) return 'ignore'
+    if (st && st.composeAutoApplied && st.caseId && String(st.caseId) !== String(pending.case_id)) return 'ignore'
+    if (st && st.caseId && String(st.caseId) === String(pending.case_id) && st.prefilledFromPending) {
+      await clearPendingSend(jwt, origin)
+      return 'bound'
+    }
 
     const caseId = String(pending.case_id)
     const caseRow = await fetchCaseSummary(jwt, origin, caseId)
@@ -77,9 +118,22 @@
       prefillStatus: 'pending-send',
     })
     await cs().setActiveComposeTab(ext, tabId)
-    // Claim so the next unrelated Write does not inherit this matter.
     await clearPendingSend(jwt, origin)
-    return true
+    return 'bound'
+  }
+
+  async function dropInheritedPendingMatter(ext, tabId) {
+    const current = await cs().getTabState(ext, tabId)
+    if (!current.prefilledFromPending || current.userOverridden || current.composeAutoApplied) return
+    await cs().setTabState(ext, tabId, {
+      caseId: null,
+      parentFileId: null,
+      prefilledFromPending: false,
+      prefillStatus: 'not-reply:new',
+      prefilledCaseNumber: '',
+      prefilledClientName: '',
+      prefilledMatterTitle: '',
+    })
   }
 
   async function resetComposeTabForManualMatter(ext, tabId, jwt, origin, status) {
@@ -119,12 +173,6 @@
       prefillDoneForTab.add(key)
       return false
     }
-    // Already bound (e.g. user opened the panel and confirmed) — do not re-claim.
-    if (st.caseId && (st.prefilledFromPending || st.composeAutoApplied)) {
-      prefillDoneForTab.add(key)
-      return false
-    }
-
     if (isDefiniteNonReplyCompose(details)) {
       const { jwt, origin } = await sh().getStoredAuth(ext)
       if (!jwt || !origin) {
@@ -132,21 +180,32 @@
         await setPrefillStatus(ext, tabId, 'not-signed-in')
         return false
       }
-      const bound = await tryBindPendingSend(ext, tabId, jwt, origin)
-      if (bound) {
+      const bound = await tryBindPendingSend(ext, tabId, jwt, origin, st)
+      if (bound === 'bound') {
         prefillDoneForTab.add(key)
         pendingRetryDeadlineByTab.delete(key)
         return true
       }
       // Mailto can open before Canary's pending-send PUT lands — retry briefly, then stop.
+      // An inherited pending matter is dropped if no fresh handoff arrives.
       if (!pendingRetryDeadlineByTab.has(key)) {
         pendingRetryDeadlineByTab.set(key, Date.now() + 6000)
       }
       if (Date.now() > pendingRetryDeadlineByTab.get(key)) {
         prefillDoneForTab.add(key)
         pendingRetryDeadlineByTab.delete(key)
-        await setPrefillStatus(ext, tabId, 'not-reply:new')
+        if (st.prefilledFromPending && !st.userOverridden && !st.composeAutoApplied) {
+          await dropInheritedPendingMatter(ext, tabId)
+        } else {
+          await setPrefillStatus(ext, tabId, 'not-reply:new')
+        }
       }
+      return false
+    }
+
+    // Already bound (e.g. user opened the panel and confirmed) — do not re-claim.
+    if (st.caseId && (st.prefilledFromPending || st.composeAutoApplied)) {
+      prefillDoneForTab.add(key)
       return false
     }
 
@@ -227,8 +286,19 @@
           for (let i = 0; i < prev.length; i++) clearTimeout(prev[i])
           prefillTimersByTab.delete(key)
         }
+        void cs().clearTabState(ext, tabId)
+        void (async function () {
+          const active = await cs().getActiveComposeTab(ext)
+          if (active != null && String(active) === String(tabId)) await cs().setActiveComposeTab(ext, null)
+        })()
       })
     }
+  }
+
+  globalThis.canaryPendingSend = {
+    classifyPendingSend: classifyPendingSend,
+    MAILTO_PENDING_TTL_MS: MAILTO_PENDING_TTL_MS,
+    MAILTO_PENDING_FRESH_MS: MAILTO_PENDING_FRESH_MS,
   }
 
   const ext = sh().getGecko()
